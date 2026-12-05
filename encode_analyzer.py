@@ -11,7 +11,12 @@ Collez dans le champ :
    avec le tableau correspondant à la version, et signale : medium et plus lent = OK,
    fast et plus rapide = REFUSÉ. Les paramètres sont pondérés (ref, bframes, me,
    subme, rd, b-adapt, rc-lookahead... pèsent plus que sao, signhide...).
-2) Estime si l'encodage vient d'un diffuseur / d'une plateforme VOD ou d'un amateur / groupe.
+2) Estime si l'encodage vient d'un diffuseur / d'une plateforme VOD ou d'un amateur / groupe,
+   avec une confiance (forte / faible / indéterminée) et les indices décisifs.
+   - Les indices qui décrivent la même chose (ABR, VBV, GOP de 2 s, GOP fixe...) sont
+     regroupés en familles plafonnées (« profil streaming » : 2 points max).
+   - « Diffuseur » n'est affiché qu'avec au moins un indice fort (bibliothèque commerciale,
+     HRD, AUD, sliced_threads, entrelacé, strict-cbr).
 
 Tableaux de presets : x265 3.3 / 3.5 / 4.1 (docs officielles) et x264 (identiques core 123 -> 164).
 Pour une autre version x265, le tableau le plus proche est utilisé et signalé « approximatif ».
@@ -145,7 +150,7 @@ def parse_input(text):
                  if l.count(" / ") > 5 and "=" in l]
         settings = max(cands, key=len) if cands else None
 
-    def field(name, first=True):
+    def field(name):
         found = re.findall(r"(?im)^\s*" + re.escape(name) + r"\s*:\s*(.+?)\s*$", text)
         return found[0] if found else None
 
@@ -208,10 +213,7 @@ def get_val(d, name, enc):
             names = {"dia": 0, "hex": 1, "umh": 2, "star": 3, "sea": 4, "full": 5,
                      "esa": 3, "tesa": 4}
             if str(v).lower() in names:
-                n = names[str(v).lower()]
-                if enc == "x264" and str(v).lower() in ("esa", "tesa"):
-                    n = {"esa": 3, "tesa": 4}[str(v).lower()]
-                return float(n)
+                return float(names[str(v).lower()])
         if name == "analyse":
             m = re.match(r"0x([0-9a-f]+):0x([0-9a-f]+)", str(v), re.I)
             if not m:
@@ -335,77 +337,117 @@ def analyze_quality(enc, ver, settings):
 PRO_LIB = re.compile(r"elemental|harmonic|ateme|telestream|vantage|mediakind|envivio|"
                      r"bitmovin|mediaconvert|brightcove|zencoder|titan|kakadu|ericsson|"
                      r"vitec|thomson|beamr|mux", re.I)
+MOD_LIB = re.compile(r"mod\s+by|\bt?mod\b|\[mod|patman|jpsdr|asuna|yuuki", re.I)
+
+# Familles d'indices qui décrivent la même chose : leur total est plafonné.
+FAMILIES = {
+    "streaming": ("profil streaming", 2.0),     # ABR, VBV, GOP 2 s, GOP fixe, scenecut=0...
+    "conteneur": ("conteneur / nommage", 2.0),  # Matroska, mkvmerge, nom de release
+}
+CRF_DEFAULT = {"x264": 23.0, "x265": 28.0}
+STRONG_GAP = 3.0   # écart de score pour une confiance forte
+WEAK_GAP = 1.5     # écart minimal pour pencher d'un côté
+
+
+def _family_scores(ind, camp):
+    """Somme des poids d'un camp, chaque famille étant plafonnée."""
+    total, fam_sum = 0.0, {}
+    for i in ind:
+        if i["camp"] != camp:
+            continue
+        if i["fam"]:
+            fam_sum[i["fam"]] = fam_sum.get(i["fam"], 0.0) + i["w"]
+        else:
+            total += i["w"]
+    capped = {}
+    for f, s in fam_sum.items():
+        cap = FAMILIES[f][1]
+        capped[f] = (min(s, cap), s)
+        total += min(s, cap)
+    return total, capped
 
 
 def analyze_origin(enc, ver, q, info):
     d = q["d"] if q else {}
-    ind = []  # (camp, poids, texte)
+    ind = []
 
-    def pro(w, t): ind.append(("DIFFUSEUR", w, t))
-    def ama(w, t): ind.append(("AMATEUR", w, t))
+    def add(camp, w, t, fort, fam):
+        ind.append({"camp": camp, "w": w, "t": t, "fort": fort, "fam": fam})
+
+    def pro(w, t, fort=False, fam=None):
+        add("DIFFUSEUR", w, t, fort, fam)
+
+    def ama(w, t, fort=False, fam=None):
+        add("AMATEUR", w, t, fort, fam)
 
     lib = info.get("lib") or ""
+    rc = str(d.get("rc", "")).lower()
+
+    # ---- bibliothèque -------------------------------------------------------
     if PRO_LIB.search(lib):
-        pro(4, f"Bibliothèque d'encodage professionnelle : {lib}")
-    if "[Windows]" in lib:
+        pro(4, f"Bibliothèque d'encodage professionnelle : {lib}", fort=True)
+    if MOD_LIB.search(lib):
+        ama(2.5, f"Build modifié (« Mod by ») : {lib}", fort=True)
+    elif "[Windows]" in lib:
         ama(0.5, "Build Windows (StaxRip / MeGUI / HandBrake...)")
 
-    rc = str(d.get("rc", "")).lower()
+    # ---- contrôle de débit --------------------------------------------------
     if rc == "crf":
-        ama(2, f"Contrôle de débit CRF ({d.get('crf', '?')}) : typique des encodages communautaires")
+        crf = _num(d.get("crf", ""))
+        dflt = CRF_DEFAULT.get(enc)
+        if crf is not None and not float(crf).is_integer():
+            ama(2.5, f"CRF fractionnaire ({crf}) : valeur ajustée à la main", fort=True)
+        elif crf is not None and dflt is not None and abs(crf - dflt) > 1e-6:
+            ama(2, f"CRF choisi à la main ({crf:g}, défaut {dflt:g})")
+        else:
+            ama(1, f"Contrôle de débit CRF ({d.get('crf', '?')})")
     elif rc in ("abr", "cbr", "2pass", "vbr", "2-pass"):
-        pro(1.5, f"Contrôle de débit {rc.upper()} (ABR/CBR/2 passes), typique des chaînes de diffusion")
+        pro(1.5, f"Contrôle de débit {rc.upper()}", fam="streaming")
 
+    if "zones" in d:
+        ama(2.5, f"zones={d['zones']} : réglage scène par scène", fort=True)
+
+    # ---- spécifique encodeur ------------------------------------------------
+    tuned = []
     if enc == "x265":
         if "hrd" in d:
-            pro(2, "HRD activé (flux de diffusion conforme)")
+            pro(2, "HRD activé (flux de diffusion conforme)", fort=True)
         if "aud" in d:
-            pro(2, "Access Unit Delimiters (aud) activés")
-        if "repeat-headers" in d:
-            pro(1.5, "repeat-headers activé (segments HLS/DASH)")
+            pro(2, "Access Unit Delimiters (aud) activés", fort=True)
         if "strict-cbr" in d:
-            pro(2, "strict-cbr activé")
+            pro(2, "strict-cbr activé", fort=True)
+        if "repeat-headers" in d:
+            pro(1, "repeat-headers activé (segments HLS/DASH)", fam="streaming")
         vm = _num(d.get("vbv-maxrate", 0)) or 0
-        if vm > 0:
-            pro(1.5, f"VBV contraint (maxrate {int(vm)} kb/s)")
-        if "no-hrd" in d and "no-aud" in d and "no-repeat-headers" in d:
-            ama(1, "no-hrd / no-aud / no-repeat-headers : valeurs par défaut x265")
+        if "no-hrd" in d and "no-aud" in d:
+            ama(0.5, "no-hrd / no-aud : valeurs par défaut x265")
         sl = _num(d.get("slices", 1)) or 1
         if sl > 1:
-            pro(1.5, f"{int(sl)} slices par image")
-        kmin_key, open_gop = "min-keyint", "open-gop" in d
-        if open_gop and rc == "crf":
-            ama(0.5, "open-gop par défaut")
+            pro(1, f"{int(sl)} slices par image")
         if "no-open-gop" in d:
-            pro(1, "GOP fermé (open-gop désactivé)")
-        # réglages affinés à la main
-        tuned = []
+            pro(1, "GOP fermé (open-gop désactivé)", fam="streaming")
         for k, dv in (("psy-rd", 2.0), ("aq-strength", 1.0), ("qcomp", 0.6)):
             v = _num(d.get(k)) if k in d else None
             if v is not None and abs(v - dv) > 1e-6:
-                tuned.append(f"{k}={v}")
+                tuned.append(f"{k}={v:g}")
         if d.get("deblock") not in (None, "0:0"):
             tuned.append(f"deblock={d['deblock']}")
-        if tuned:
-            ama(1.5, "Réglages affinés à la main : " + ", ".join(tuned))
     else:
         nh = str(d.get("nal_hrd", "none")).lower()
+        aud_on = str(d.get("aud", "0")) == "1"
         if nh in ("vbr", "cbr"):
-            pro(2.5, f"nal_hrd={nh} (flux broadcast)")
-        if str(d.get("aud", "0")) == "1":
-            pro(2, "Access Unit Delimiters (aud=1)")
+            pro(2.5, f"nal_hrd={nh} (flux broadcast)", fort=True)
+        elif "nal_hrd" in d and not aud_on:
+            ama(0.5, "nal_hrd=none sans aud : valeurs par défaut x264")
+        if aud_on:
+            pro(2, "Access Unit Delimiters (aud=1)", fort=True)
         if str(d.get("sliced_threads", "0")) == "1":
-            pro(2, "sliced_threads (encodage faible latence / live)")
+            pro(2, "sliced_threads (encodage faible latence / live)", fort=True)
         if str(d.get("interlaced", "0")) not in ("0", "False"):
-            pro(1.5, "Flux entrelacé (typique broadcast TV)")
+            pro(2, f"Flux entrelacé ({d.get('interlaced')}) : typique broadcast TV", fort=True)
         if str(d.get("intra_refresh", "0")) == "1":
-            pro(1.5, "intra_refresh (live)")
+            pro(1, "intra_refresh (live)")
         vm = _num(d.get("vbv_maxrate", 0)) or 0
-        if vm > 0 and rc == "crf":
-            pro(0.5, f"CRF plafonné par VBV (maxrate {int(vm)}) : compatibilité matériel")
-        elif vm > 0:
-            pro(1.5, f"VBV contraint (maxrate {int(vm)} kb/s)")
-        tuned = []
         pr = str(d.get("psy_rd", "1.00:0.00"))
         if pr not in ("1.00:0.00", "1.0:0.0"):
             tuned.append(f"psy_rd={pr}")
@@ -415,62 +457,122 @@ def analyze_origin(enc, ver, q, info):
         dbk = str(d.get("deblock", "1:0:0"))
         if dbk not in ("1:0:0", "0:0:0"):
             tuned.append(f"deblock={dbk}")
-        if tuned:
-            ama(1.5, "Réglages affinés à la main : " + ", ".join(tuned))
 
-    # GOP
+    if vm > 0 and rc == "crf":
+        pro(0.5, f"CRF plafonné par VBV (maxrate {int(vm)}) : compatibilité matériel",
+            fam="streaming")
+    elif vm > 0:
+        pro(1.5, f"VBV contraint (maxrate {int(vm)} kb/s)", fam="streaming")
+
+    if tuned:
+        ama(2, "Réglages psy / aq / deblock modifiés à la main : " + ", ".join(tuned), fort=True)
+
+    # ---- GOP ----------------------------------------------------------------
     kf = _num(d.get("keyint", "")) if "keyint" in d else None
-    kmin = _num(d.get("min-keyint", d.get("keyint_min", ""))) if ("min-keyint" in d or "keyint_min" in d) else None
+    kmin = _num(d.get("min-keyint", d.get("keyint_min", ""))) \
+        if ("min-keyint" in d or "keyint_min" in d) else None
     sc = _num(d.get("scenecut", "")) if "scenecut" in d else None
     if kf is not None:
         if kf == 250:
             ama(1, "keyint=250 (valeur par défaut)")
         elif kf in (48, 50, 60, 96, 100, 120, 144, 192, 240, 288, 300):
-            pro(1.5, f"keyint={int(kf)} : GOP aligné sur 2 à 10 s (segmentation ABR)")
+            pro(1.5, f"keyint={int(kf)} : GOP aligné sur 2 à 10 s", fam="streaming")
         if kmin is not None and kf and kmin == kf:
-            pro(1.5, "GOP fixe (min-keyint = keyint)")
+            pro(1.5, "GOP fixe (min-keyint = keyint)", fam="streaming")
     if sc == 0:
-        pro(2, "scenecut=0 (GOP fixe, alignement des segments)")
+        pro(1.5, "scenecut=0 (GOP fixe, alignement des segments)", fam="streaming")
 
-    # Infos NFO
+    # ---- réglages restés au preset medium par défaut ------------------------
+    if (q and q["idx"] == MEDIUM and q["conf"] >= 0.95 and not q["deficits"]
+            and not tuned and "zones" not in d):
+        ama(1, "Réglages identiques au preset medium par défaut (aucun réglage métier)")
+
+    # ---- infos NFO ----------------------------------------------------------
     if info.get("Encoded by"):
-        ama(2, f"Champ « Encoded by » renseigné : {info['Encoded by']}")
+        ama(2, f"Champ « Encoded by » renseigné : {info['Encoded by']}", fort=True)
     wa = info.get("Writing application") or ""
     if "mkvmerge" in wa.lower():
-        ama(1.5, f"Mux via mkvmerge ({wa.split('(')[0].strip()}) : outil de la scène/communauté")
+        ama(1.5, f"Mux via mkvmerge ({wa.split('(')[0].strip()})", fam="conteneur")
     fmt_ = (info.get("Format") or "").lower()
     if fmt_ == "matroska":
-        ama(1, "Conteneur Matroska (les plateformes/diffuseurs livrent MP4/TS)")
+        ama(1, "Conteneur Matroska (les plateformes livrent MP4/TS)", fam="conteneur")
     elif "transport" in fmt_ or fmt_ in ("mpeg-ts", "bdav"):
         pro(1, "Conteneur MPEG-TS (capture/flux de diffusion)")
     name = info.get("Complete name") or info.get("Title") or ""
-    if re.search(r"-[A-Za-z0-9]{2,12}(\.\w{2,4})?$", name) and re.search(r"x26[45]|WEB|BluRay|HDTV", name, re.I):
-        ama(1, f"Nom de release au format P2P/scène : {name}")
+    if re.search(r"-[A-Za-z0-9]{2,12}(\.\w{2,4})?$", name) and \
+            re.search(r"x26[45]|WEB|BluRay|HDTV", name, re.I):
+        ama(1, f"Nom de release au format P2P/scène : {name}", fam="conteneur")
 
-    p = sum(w for c, w, _ in ind if c == "DIFFUSEUR")
-    a = sum(w for c, w, _ in ind if c == "AMATEUR")
+    # ---- scores et verdict --------------------------------------------------
+    p, p_fam = _family_scores(ind, "DIFFUSEUR")
+    a, a_fam = _family_scores(ind, "AMATEUR")
+    strong_p = [i for i in ind if i["camp"] == "DIFFUSEUR" and i["fort"]]
+    strong_a = [i for i in ind if i["camp"] == "AMATEUR" and i["fort"]]
     diff = p - a
-    if p >= 3 and diff >= 2.5:
-        level, text = "pro", "PROBABLE DIFFUSEUR / PLATEFORME VOD"
-    elif a >= 3 and -diff >= 2.5:
-        level, text = "ama", "PROBABLE ENCODAGE AMATEUR / GROUPE"
+
+    def top(camp, n=3):
+        lst = [i for i in ind if i["camp"] == camp]
+        lst.sort(key=lambda i: (not i["fort"], -i["w"]))
+        return lst[:n]
+
+    reason = ""
+    if strong_p and diff >= STRONG_GAP and not strong_a:
+        level, conf, side = "pro", "forte", "DIFFUSEUR"
+    elif strong_p and diff >= WEAK_GAP:
+        level, conf, side = "pro_low", "faible", "DIFFUSEUR"
+        reason = ("Indices amateur forts présents aussi." if strong_a
+                  else "Écart modéré entre les deux camps.")
+    elif strong_a and -diff >= STRONG_GAP and not strong_p:
+        level, conf, side = "ama", "forte", "AMATEUR"
+    elif a >= 2 and -diff >= WEAK_GAP:
+        level, conf, side = "ama_low", "faible", "AMATEUR"
+        reason = ("Indices diffuseur forts présents aussi." if strong_p
+                  else "Aucun indice amateur fort : seulement des valeurs par défaut / indices faibles.")
     else:
-        level, text = "unk", "ORIGINE INDÉTERMINÉE / MIXTE"
-    return {"level": level, "text": text, "pro": p, "ama": a, "ind": ind}
+        level, conf, side = "unk", "indéterminée", None
+        if not ind:
+            reason = "Aucun indice exploitable dans les paramètres."
+        elif diff >= WEAK_GAP and not strong_p:
+            reason = ("Seulement des indices faibles côté diffuseur (profil streaming) : "
+                      "un groupe peut aussi encoder en ABR/VBV avec GOP fixe.")
+        elif strong_p and strong_a:
+            reason = "Indices forts contradictoires dans les deux camps."
+        else:
+            reason = f"Écart trop faible (diffuseur {p:.1f} / amateur {a:.1f})."
+
+    if side == "DIFFUSEUR":
+        text = "PROBABLE DIFFUSEUR / PLATEFORME VOD"
+        decisive = top("DIFFUSEUR")
+    elif side == "AMATEUR":
+        text = "PROBABLE ENCODAGE AMATEUR / GROUPE"
+        decisive = top("AMATEUR")
+    else:
+        text = "ORIGINE INDÉTERMINÉE — l'appli ne peut pas trancher"
+        decisive = top("DIFFUSEUR", 1) + top("AMATEUR", 1)
+
+    caps = []
+    for camp_fam in (p_fam, a_fam):
+        for f, (kept, raw) in camp_fam.items():
+            if raw > kept + 1e-9:
+                caps.append(f"« {FAMILIES[f][0]} » plafonné à {kept:g} (au lieu de {raw:g})")
+
+    return {"level": level, "text": text, "conf": conf, "reason": reason,
+            "decisive": decisive, "caps": caps, "pro": p, "ama": a, "ind": ind}
 
 
 # ----------------------------------------------------------------------------
 # INTERFACE
 # ----------------------------------------------------------------------------
 COLORS = {"ok": "#2e7d32", "warn": "#ef6c00", "bad": "#c62828", "none": "#616161",
-          "pro": "#1565c0", "ama": "#6a1b9a", "unk": "#616161"}
+          "pro": "#1565c0", "pro_low": "#5c8fcf", "ama": "#6a1b9a", "ama_low": "#9c6bb5",
+          "unk": "#616161"}
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Analyseur de presets d'encodage x264 / x265")
-        self.geometry("1050x800")
+        self.geometry("1050x820")
         self.minsize(900, 650)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(3, weight=1)
@@ -493,8 +595,7 @@ class App(tk.Tk):
         ban = ttk.Frame(self, padding=(8, 0))
         ban.grid(row=1, column=0, sticky="ew")
         ban.columnconfigure((0, 1), weight=1, uniform="b")
-        self.q_title = ttk.Label(ban, text="1) PRESET / QUALITÉ", font=("Segoe UI", 9, "bold"))
-        self.q_title.grid(row=0, column=0, sticky="w")
+        ttk.Label(ban, text="1) PRESET / QUALITÉ", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(ban, text="2) ORIGINE DE L'ENCODAGE", font=("Segoe UI", 9, "bold")).grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.q_lbl = tk.Label(ban, text="En attente…", bg=COLORS["none"], fg="white",
                               font=("Segoe UI", 13, "bold"), wraplength=480, height=3)
@@ -503,9 +604,9 @@ class App(tk.Tk):
                               font=("Segoe UI", 13, "bold"), wraplength=480, height=3)
         self.o_lbl.grid(row=1, column=1, sticky="ew", pady=3, padx=(8, 0))
         self.q_sub = ttk.Label(ban, text="", wraplength=480, justify="left")
-        self.q_sub.grid(row=2, column=0, sticky="w")
+        self.q_sub.grid(row=2, column=0, sticky="nw")
         self.o_sub = ttk.Label(ban, text="", wraplength=480, justify="left")
-        self.o_sub.grid(row=2, column=1, sticky="w", padx=(8, 0))
+        self.o_sub.grid(row=2, column=1, sticky="nw", padx=(8, 0))
 
         self.bar = tk.Canvas(self, height=34, highlightthickness=0)
         self.bar.grid(row=2, column=0, sticky="ew", padx=8, pady=(6, 0))
@@ -517,13 +618,13 @@ class App(tk.Tk):
         self.tv = self._tree(nb, ("Paramètre", "Fichier", "Medium", "Preset détecté", "Poids", "Statut"),
                              (150, 110, 110, 130, 60, 220))
         nb.add(self.tv.master, text="Détail des paramètres")
-        self.tv2 = self._tree(nb, ("Camp", "Poids", "Indice"), (110, 60, 700))
+        self.tv2 = self._tree(nb, ("Camp", "Force", "Poids", "Famille", "Indice"),
+                              (100, 60, 50, 140, 560))
         nb.add(self.tv2.master, text="Indices d'origine")
         self.t_info = scrolledtext.ScrolledText(nb, wrap="word", font=("Consolas", 9))
         nb.add(self.t_info, text="Infos extraites")
-        for tv in (self.tv,):
-            tv.tag_configure("bad", background="#ffcdd2")
-            tv.tag_configure("good", background="#c8e6c9")
+        self.tv.tag_configure("bad", background="#ffcdd2")
+        self.tv.tag_configure("good", background="#c8e6c9")
         self.tv2.tag_configure("DIFFUSEUR", background="#bbdefb")
         self.tv2.tag_configure("AMATEUR", background="#e1bee7")
         self.t_prob.tag_configure("bad", foreground="#c62828")
@@ -595,8 +696,11 @@ class App(tk.Tk):
         if not enc or not info["settings"]:
             self.q_lbl.config(text="Aucun paramètre x264 / x265 trouvé", bg=COLORS["none"])
             if info["is_nfo"]:
-                self.o_lbl.config(text="Pas de ré-encodage détecté : flux natif probable (WEB-DL / diffuseur)", bg=COLORS["pro"])
-                self.o_sub.config(text="À confirmer : aucune ligne « Encoding settings » dans le NFO.")
+                self.o_lbl.config(text="Pas de ré-encodage détecté : flux natif probable "
+                                       "(WEB-DL / diffuseur)\nConfiance : faible",
+                                  bg=COLORS["pro_low"])
+                self.o_sub.config(text="Aucune ligne « Encoding settings » dans le NFO : "
+                                       "rien à analyser côté paramètres.")
             return
 
         q = analyze_quality(enc, ver, info["settings"])
@@ -607,7 +711,6 @@ class App(tk.Tk):
                                f"(table : {q['table']})")
         self.draw_bar(q)
 
-        # onglet problèmes : uniquement ce qui pose problème
         if q["deficits"]:
             for p, a, med, w in sorted(q["deficits"], key=lambda x: -x[3]):
                 lvl = "critique" if w >= 3 else "important" if w >= 2 else "mineur"
@@ -624,11 +727,19 @@ class App(tk.Tk):
             self.tv.insert("", "end", values=(p, a, med, det, w, st), tags=(tag,) if tag else ())
 
         o = analyze_origin(enc, ver, q, info)
-        self.o_lbl.config(text=o["text"], bg=COLORS[o["level"]])
-        self.o_sub.config(text=f"Indices diffuseur : {o['pro']:.1f}  |  indices amateur : {o['ama']:.1f}\n"
-                               "(estimation heuristique, à confirmer)")
-        for camp, w, t in sorted(o["ind"], key=lambda x: -x[1]):
-            self.tv2.insert("", "end", values=(camp, w, t), tags=(camp,))
+        self.o_lbl.config(text=f"{o['text']}\nConfiance : {o['conf']}", bg=COLORS[o["level"]])
+        lines = [f"Score diffuseur : {o['pro']:.1f}  |  amateur : {o['ama']:.1f}"]
+        if o["reason"]:
+            lines.append(o["reason"])
+        if o["decisive"]:
+            lines.append("Indices décisifs :")
+            lines += [f"  • [{'fort' if i['fort'] else 'faible'}] {i['t']}" for i in o["decisive"]]
+        lines += [f"  ({c})" for c in o["caps"]]
+        self.o_sub.config(text="\n".join(lines))
+        for i in sorted(o["ind"], key=lambda i: (i["camp"], not i["fort"], -i["w"])):
+            fam = FAMILIES[i["fam"]][0] if i["fam"] else ""
+            self.tv2.insert("", "end", values=(i["camp"], "fort" if i["fort"] else "faible",
+                                               i["w"], fam, i["t"]), tags=(i["camp"],))
 
 
 if __name__ == "__main__":
