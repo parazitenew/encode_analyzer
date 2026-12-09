@@ -17,6 +17,9 @@ Collez dans le champ :
      regroupés en familles plafonnées (« profil streaming » : 2 points max).
    - « Diffuseur » n'est affiché qu'avec au moins un indice fort (bibliothèque commerciale,
      HRD, AUD, sliced_threads, entrelacé, strict-cbr).
+   - Familles supplémentaires : « conformité diffusion » (HRD, AUD, slices, sliced_threads,
+     intra_refresh : plafond 2,5, donc jamais « forte » à lui seul) et « valeurs par défaut »
+     (plafond 1,5). strict-cbr est rattaché au profil streaming.
 
 Tableaux de presets : x265 3.3 / 3.5 / 4.1 (docs officielles) et x264 (identiques core 123 -> 164).
 Pour une autre version x265, le tableau le plus proche est utilisé et signalé « approximatif ».
@@ -343,6 +346,12 @@ MOD_LIB = re.compile(r"mod\s+by|\bt?mod\b|\[mod|patman|jpsdr|asuna|yuuki", re.I)
 FAMILIES = {
     "streaming": ("profil streaming", 2.0),     # ABR, VBV, GOP 2 s, GOP fixe, scenecut=0...
     "conteneur": ("conteneur / nommage", 2.0),  # Matroska, mkvmerge, nom de release
+    # HRD, AUD, slices, sliced_threads, intra_refresh : un seul choix de configuration
+    # (« sortie conforme diffusion / faible latence »). Plafond < STRONG_GAP : ce cluster
+    # seul ne suffit jamais à afficher une confiance « forte ».
+    "diffusion": ("conformité diffusion", 2.5),
+    # Réglages laissés par défaut : un seul signal, compté une seule fois.
+    "defauts": ("valeurs par défaut", 1.5),
 }
 CRF_DEFAULT = {"x264": 23.0, "x265": 28.0}
 STRONG_GAP = 3.0   # écart de score pour une confiance forte
@@ -411,19 +420,19 @@ def analyze_origin(enc, ver, q, info):
     tuned = []
     if enc == "x265":
         if "hrd" in d:
-            pro(2, "HRD activé (flux de diffusion conforme)", fort=True)
+            pro(2, "HRD activé (flux de diffusion conforme)", fort=True, fam="diffusion")
         if "aud" in d:
-            pro(2, "Access Unit Delimiters (aud) activés", fort=True)
-        if "strict-cbr" in d:
-            pro(2, "strict-cbr activé", fort=True)
+            pro(2, "Access Unit Delimiters (aud) activés", fort=True, fam="diffusion")
+        if "strict-cbr" in d:  # même signal que ABR/CBR + VBV
+            pro(2, "strict-cbr activé", fort=True, fam="streaming")
         if "repeat-headers" in d:
             pro(1, "repeat-headers activé (segments HLS/DASH)", fam="streaming")
         vm = _num(d.get("vbv-maxrate", 0)) or 0
         if "no-hrd" in d and "no-aud" in d:
-            ama(0.5, "no-hrd / no-aud : valeurs par défaut x265")
+            ama(0.5, "no-hrd / no-aud : valeurs par défaut x265", fam="defauts")
         sl = _num(d.get("slices", 1)) or 1
         if sl > 1:
-            pro(1, f"{int(sl)} slices par image")
+            pro(1, f"{int(sl)} slices par image", fam="diffusion")
         if "no-open-gop" in d:
             pro(1, "GOP fermé (open-gop désactivé)", fam="streaming")
         for k, dv in (("psy-rd", 2.0), ("aq-strength", 1.0), ("qcomp", 0.6)):
@@ -436,17 +445,18 @@ def analyze_origin(enc, ver, q, info):
         nh = str(d.get("nal_hrd", "none")).lower()
         aud_on = str(d.get("aud", "0")) == "1"
         if nh in ("vbr", "cbr"):
-            pro(2.5, f"nal_hrd={nh} (flux broadcast)", fort=True)
+            pro(2.5, f"nal_hrd={nh} (flux broadcast)", fort=True, fam="diffusion")
         elif "nal_hrd" in d and not aud_on:
-            ama(0.5, "nal_hrd=none sans aud : valeurs par défaut x264")
+            ama(0.5, "nal_hrd=none sans aud : valeurs par défaut x264", fam="defauts")
         if aud_on:
-            pro(2, "Access Unit Delimiters (aud=1)", fort=True)
+            pro(2, "Access Unit Delimiters (aud=1)", fort=True, fam="diffusion")
         if str(d.get("sliced_threads", "0")) == "1":
-            pro(2, "sliced_threads (encodage faible latence / live)", fort=True)
+            pro(2, "sliced_threads (encodage faible latence / live)", fort=True,
+                fam="diffusion")
         if str(d.get("interlaced", "0")) not in ("0", "False"):
             pro(2, f"Flux entrelacé ({d.get('interlaced')}) : typique broadcast TV", fort=True)
         if str(d.get("intra_refresh", "0")) == "1":
-            pro(1, "intra_refresh (live)")
+            pro(1, "intra_refresh (live)", fam="diffusion")
         vm = _num(d.get("vbv_maxrate", 0)) or 0
         pr = str(d.get("psy_rd", "1.00:0.00"))
         if pr not in ("1.00:0.00", "1.0:0.0"):
@@ -474,9 +484,10 @@ def analyze_origin(enc, ver, q, info):
     sc = _num(d.get("scenecut", "")) if "scenecut" in d else None
     if kf is not None:
         if kf == 250:
-            ama(1, "keyint=250 (valeur par défaut)")
-        elif kf in (48, 50, 60, 96, 100, 120, 144, 192, 240, 288, 300):
-            pro(1.5, f"keyint={int(kf)} : GOP aligné sur 2 à 10 s", fam="streaming")
+            ama(1, "keyint=250 (valeur par défaut)", fam="defauts")
+        # 240 et 300 (10 s) retirés : valeurs courantes côté amateur (HandBrake, etc.)
+        elif kf in (48, 50, 60, 96, 100, 120, 144, 192, 288):
+            pro(1.5, f"keyint={int(kf)} : GOP aligné sur 2 à 12 s", fam="streaming")
         if kmin is not None and kf and kmin == kf:
             pro(1.5, "GOP fixe (min-keyint = keyint)", fam="streaming")
     if sc == 0:
@@ -485,7 +496,8 @@ def analyze_origin(enc, ver, q, info):
     # ---- réglages restés au preset medium par défaut ------------------------
     if (q and q["idx"] == MEDIUM and q["conf"] >= 0.95 and not q["deficits"]
             and not tuned and "zones" not in d):
-        ama(1, "Réglages identiques au preset medium par défaut (aucun réglage métier)")
+        ama(1, "Réglages identiques au preset medium par défaut (aucun réglage métier)",
+            fam="defauts")
 
     # ---- infos NFO ----------------------------------------------------------
     if info.get("Encoded by"):
